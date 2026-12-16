@@ -2,6 +2,7 @@ from html import escape as h
 from pathlib import Path
 from datetime import date,timedelta
 import os,hashlib
+import logging
 import pandas as pd
 import streamlit as st
 from catalog import load_catalog
@@ -250,6 +251,9 @@ if submit:
             elif type(e).__name__ in ('AuthenticationError','PermissionDeniedError','NotFoundError','BadRequestError','RateLimitError','APIConnectionError'):ss.last_error=[safe_api_error(e)]
             elif type(e).__name__ in ('IntentError','RetrievalError'):ss.last_error=[str(e)]
             elif isinstance(e,ValueError):ss.last_error=['A retrieved value or AI response could not be processed. No timetable was generated. Please retry. If this continues, check the course data and selected model.']
+            elif isinstance(e,AttributeError):
+                logging.exception('Planning failed during %s',planning_stage)
+                ss.last_error=['Planning failed during '+planning_stage+' (AttributeError). Check the app logs for the traceback.']
             else:ss.last_error=['Planning could not complete ('+type(e).__name__+'). Check the selected provider, API key and models.']
 
 if ss.pref and ss.pref.get('open_questions'):
