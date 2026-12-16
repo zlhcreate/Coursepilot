@@ -1,6 +1,10 @@
-from pydantic import BaseModel,Field
-from typing import List,Optional,Dict
+import json
+from copy import deepcopy
+from textwrap import dedent
+from typing import Dict, List, Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from schedule_rules import ScheduleRule
+
 
 class Internship(BaseModel):
     days:int=Field(ge=1,le=7)
@@ -53,12 +57,6 @@ def validate_tiers(tiers):
     flat=[d for tier in tiers for d in tier]
     if any(len(tier)!=1 for tier in tiers) or len(flat)!=len(set(flat)) or not set(flat)<=set(DIMENSIONS):
         raise ValueError('priority_tiers must use each request dimension at most once, in singleton tiers; equal priorities are not allowed.')
-
-import json
-from typing import List,Optional,Literal
-from copy import deepcopy
-from pydantic import BaseModel,Field,ConfigDict,ValidationError,create_model
-from textwrap import dedent
 
 class IntentError(ValueError):
     pass
@@ -137,20 +135,13 @@ POLICY = dedent("""
     Do not directly populate time windows, earliest/latest bounds
     or time-of-day preference flags in preferences.
 
-    Represent weekdays as Monday=0 through Sunday=6.
-    Use time_requests.terms for term-specific requests. An empty list means
-    all terms. From Fall 2 onwards means Fall_2, Spring_1 and Spring_2.
-    Put whole-day restrictions scoped to a term in time_requests too,
-    using action=avoid, period=custom, start=0, end=1440 and the given days.
-    Do not put term-specific days in the global blocked_days or avoid_days.
-    For weekdays evenings only, allow weekends and block weekday times
-    before 18:00 using a latest/earliest boundary or an avoid custom window.
-    Represent clock times as minutes from midnight.
-    Use all seven days unless the student specifies otherwise.
+    Represent weekdays as Monday=0 through Sunday=6 and clock times as
+    minutes from midnight. Use all seven days unless the student specifies
+    otherwise. An empty time_requests.terms means all terms; "from Fall 2
+    onwards" means Fall_2, Spring_1 and Spring_2.
 
-    Use blocked_days for whole-day unavailability and avoid_days
-    for preferred weekday avoidance.
-    Whole-day restrictions may also use time_requests.
+    For "weekdays evenings only", allow weekends and avoid weekday times
+    before 18:00 using an explicit boundary or custom avoid window.
 
     Named periods:
     - morning: 00:00-12:00
@@ -184,7 +175,9 @@ POLICY = dedent("""
 
     # 4. Calendar-Level Scheduling Constraints
     Use preferences.schedule_rules only for explicitly requested
-    timetable requirements.
+    timetable requirements, applying them to all unfinished terms unless
+    the student specifies otherwise. Use terms=[] by default and these
+    canonical term identifiers: Fall_1, Fall_2, Spring_1, Spring_2.
 
     Supported rules:
     - max_courses_per_day: Maximum distinct courses per actual date.
@@ -205,14 +198,10 @@ POLICY = dedent("""
     - "Try to have consecutive teaching days" -> consecutive_days, limit=null, strength=prefer
     - "Within three consecutive teaching days" -> consecutive_days, limit=3
 
-    Use null limits for qualitative optimization requests.
-    Never invent numerical thresholds. Ask for clarification if a mandatory numerical threshold is required but unspecified.
+    Use limit=null for qualitative optimization requests. Never invent
+    numerical thresholds; ask for clarification if a mandatory numerical
+    threshold is required but unspecified.
 
-    Apply rules to all unfinished terms unless explicitly restricted.
-    Use terms=[] by default and canonical term identifiers:
-    Fall_1, Fall_2, Spring_1, Spring_2.
-
-    Default to all weekdays (Monday through Sunday).
     Include exams only when explicitly requested; otherwise,
     include_exams=false.
 
@@ -237,8 +226,8 @@ POLICY = dedent("""
     They must not override mandatory requirements or confirmed decisions.
 
     # 6. Conflict Handling
-    Preserve all user requirements, including conflicting ones.
-    Never remove or rewrite the student's stated requirements.
+    Preserve every stated requirement, even when requirements conflict;
+    do not remove or rewrite them.
 
     Leave academic feasibility, enrollment requirements and timetable
     conflict detection to the planning engine.
@@ -250,12 +239,69 @@ POLICY = dedent("""
     Return short, specific clarification_questions only for genuinely
     unresolved requirements.
 
-    Preserve all understood preferences when asking for clarification.
     Do not invent unsupported assumptions or numerical limits.
 
     Follow the supplied JSON schema and use its defaults where applicable.
     Return structured intent only, not a timetable or course plan.
 """).strip()
+
+def _time_request_interval(rule, scoped):
+    if rule.action in ('earliest', 'latest'):
+        if rule.period != 'custom':
+            if scoped:
+                raise ValueError('Clock boundaries require a custom period.')
+            raise ValueError(
+                'Earliest/latest requires an explicit custom clock bound, '
+                'not a named period.'
+            )
+
+        bound = rule.start if rule.action == 'earliest' else rule.end
+        if bound is None or not 0 <= bound <= 1440:
+            message = 'Invalid clock boundary.' if scoped else (
+                'Explicit time bound must be minutes0..1440.'
+            )
+            raise ValueError(message)
+
+        return (0, bound) if rule.action == 'earliest' else (bound, 1440)
+
+    if rule.period in PERIODS:
+        start, end = PERIODS[rule.period]
+        if (rule.start is not None and rule.start != start) or (
+            rule.end is not None and rule.end != end
+        ):
+            if scoped:
+                raise ValueError(
+                    'Named period bounds must match the documented interval.'
+                )
+            raise ValueError(
+                'Named period bounds must match the documented interval; '
+                'use custom for other times.'
+            )
+    else:
+        start, end = rule.start, rule.end
+
+    if scoped:
+        valid = (
+            start is not None
+            and end is not None
+            and 0 <= start <= end <= 1440
+        )
+    else:
+        valid = (
+            start is not None
+            and end is not None
+            and 0 <= start < end <= 1440
+        )
+    if not valid:
+        message = (
+            'Invalid scoped time interval.'
+            if scoped
+            else 'A custom interval needs valid start/end minutes.'
+        )
+        raise ValueError(message)
+
+    return start, end
+
 
 def compile_preferences(answer,courses):
     p=Preferences.model_validate(answer.preferences.model_dump())
@@ -280,38 +326,21 @@ def compile_preferences(answer,courses):
     for rule in answer.time_requests:
         if not rule.days or any(type(d) is not int or not 0<=d<=6 for d in rule.days):raise ValueError('days must contain weekdays0..6.')
         days=sorted(set(rule.days))
-        if rule.terms:
-            if rule.action in ('earliest','latest'):
-                if rule.period!='custom':raise ValueError('Clock boundaries require a custom period.')
-                bound=rule.start if rule.action=='earliest' else rule.end
-                if bound is None or not 0<=bound<=1440:raise ValueError('Invalid clock boundary.')
-                a,b=(0,bound) if rule.action=='earliest' else (bound,1440)
-            elif rule.period in PERIODS:
-                a,b=PERIODS[rule.period]
-                if (rule.start is not None and rule.start!=a) or (rule.end is not None and rule.end!=b):raise ValueError('Named period bounds must match the documented interval.')
-            else:a,b=rule.start,rule.end
-            if a is None or b is None or not 0<=a<=b<=1440:raise ValueError('Invalid scoped time interval.')
+        scoped=bool(rule.terms)
+        a,b=_time_request_interval(rule,scoped)
+        if scoped:
             if a<b:
                 item={'terms':list(dict.fromkeys(rule.terms)),'days':days,'start':a,'end':b,
                       'action':'prefer' if rule.action=='prefer' else 'avoid'}
                 if item not in p.scoped_time_rules:p.scoped_time_rules.append(item)
             continue
         if rule.action in ('earliest','latest'):
-            if rule.period!='custom':raise ValueError('Earliest/latest requires an explicit custom clock bound, not a named period.')
-            bound=rule.start if rule.action=='earliest' else rule.end
-            if bound is None or not 0<=bound<=1440:raise ValueError('Explicit time bound must be minutes0..1440.')
+            bound=b if rule.action=='earliest' else a
             if days==list(range(7)):
                 if rule.action=='earliest':p.earliest=max(p.earliest,bound)
                 else:p.latest=min(p.latest,bound)
                 continue
-            a,b=(0,bound) if rule.action=='earliest' else (bound,1440)
             if a==b:continue
-        else:
-            if rule.period in PERIODS:
-                a,b=PERIODS[rule.period]
-                if (rule.start is not None and rule.start!=a) or (rule.end is not None and rule.end!=b):raise ValueError('Named period bounds must match the documented interval; use custom for other times.')
-            else:a,b=rule.start,rule.end
-            if a is None or b is None or not 0<=a<b<=1440:raise ValueError('A custom interval needs valid start/end minutes.')
         destination=p.preferred_windows if rule.action=='prefer' else p.blocked_windows
         for day in days:
             window={'day':day,'start':a,'end':b}
@@ -338,8 +367,7 @@ def decode_response(content):
         prefs=dict(prefs)
         tiers=prefs.get('priority_tiers')
         if isinstance(tiers,list) and tiers:
-            # These tiers are inferred by the model. Resolve ties in their
-            # returned order and keep the first occurrence of each dimension.
+            #returned order and keep the first occurrence of each dimension.
             flat=[]
             for tier in tiers:
                 group=[tier] if isinstance(tier,str) else tier
@@ -383,5 +411,5 @@ def parse_grounded(text,courses,key,model,base_url,auth_mode,evidence=()):
                 continue
             raise IntentError('The AI interpretation could not be validated after two repair attempts. '
                 'Reason: '+detail+' No timetable was generated.') from None
-        return preferences,'RAG retrieval + LLM interpretation'
+        return preferences
     raise IntentError('The AI could not interpret your request. Please retry.')

@@ -60,12 +60,11 @@ class Retriever:
                 self.chunks.append({'id':f"{c['code']}:{i+1}",'code':c['code'],'source':c['source'],'start_offset':start,'end_offset':end,'class_campuses':sorted({campus(e) for events in c['sections'].values() for e in events if e.get('type','Class')=='Class'}),'text':text})
         self.counts=[Counter(tokens(x['text'])) for x in self.chunks]
         self.idf={t:math.log(1+len(self.chunks)/(1+sum(t in d for d in self.counts))) for d in self.counts for t in d}
-        self.mode='Local lexical retrieval';self.vectors=None
+        self.vectors=None
         (self.root/'data').mkdir(exist_ok=True)
         if key:
             from ai_client import make_client
             self.client=make_client(key,base_url,auth_mode)
-            self.mode='Local lexical retrieval + configured LLM'
         if key and semantic:
             digest=hashlib.sha256((json.dumps(self.chunks)+model+str(base_url)).encode()).hexdigest()
             path=self.root/'data'/('embeddings_'+digest[:16]+'.npy')
@@ -73,7 +72,6 @@ class Retriever:
             else:
                 self.vectors=embedding_matrix(self.client,model,[x['text'] for x in self.chunks]);save_vectors(path,self.vectors)
             if self.vectors.ndim!=2 or self.vectors.shape[0]!=len(self.chunks) or not np.isfinite(self.vectors).all():raise RetrievalError('The cached document index is invalid. Rebuild the embedding index before planning.')
-            self.mode='Embedding retrieval'
 
     def search(self,q,k=6,code=None):
         if self.vectors is not None:

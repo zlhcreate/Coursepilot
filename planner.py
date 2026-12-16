@@ -1,14 +1,11 @@
 from datetime import date
 from itertools import combinations
 import time
-
 from preferences import DIMENSIONS
 from schedule_rules import (
     normalized_cost,
-    summary as rule_summary,
     violations as calendar_violations,
 )
-
 
 TERMS = ["Fall_1", "Fall_2", "Spring_1", "Spring_2"]
 DEFAULT_CAPS = {"Fall_1": 8, "Fall_2": 8, "Spring_1": 8, "Spring_2": 6}
@@ -57,7 +54,7 @@ def campus_mismatch(event, p):
     return place in p.excluded_locations or bool(preferred and place not in preferred)
 
 
-def session_scores(c, events, p, relevance, *, time_cost=None, location_cost=None):
+def session_scores(c, events, p, relevance):
     requested = list(dict.fromkeys(p.must + p.course_order))
     code = c["code"]
     course = (
@@ -83,16 +80,14 @@ def session_scores(c, events, p, relevance, *, time_cost=None, location_cost=Non
         + int(p.prefer_afternoon)
         + int(bool(p.preferred_windows)),
     )
-    if time_cost is None:
-        time_cost = time_preference_cost(events, p, c["term"])
+    time_cost = time_preference_cost(events, p, c["term"])
     time = -round(1000 * time_cost / (max(1, len(events)) * conditions))
     classes = [e for e in events if e.get("type", "Class") == "Class"]
-    if location_cost is None:
-        location_cost = (
-            sum(campus_mismatch(e, p) for e in classes)
-            if preferred_campuses(p) or p.excluded_locations
-            else 0
-        )
+    location_cost = (
+        sum(campus_mismatch(e, p) for e in classes)
+        if preferred_campuses(p) or p.excluded_locations
+        else 0
+    )
     location = -round(1000 * location_cost / max(1, len(classes)))
     return {
         "courses": course,
@@ -165,7 +160,7 @@ def assessment_violations(codes, lookup, p):
     return errors
 
 
-def calendar_errors(selected, courses, lookup, p):
+def calendar_errors(selected, lookup, p):
     days = {
         date.fromisoformat(e["date"]).weekday()
         for code, sec in selected.items()
@@ -178,17 +173,15 @@ def calendar_errors(selected, courses, lookup, p):
         errors.append(
             f"Teaching days do not fit within {p.consecutive_days} consecutive weekdays."
         )
-    return errors + [
-        x["message"] for x in calendar_violations(selected, courses, p, hard_only=True)
-    ]
+    return errors
 
 
-def validate(selected, courses, completed, p, target=None, strict_dimensions=()):
+def validate(selected, courses, completed, p, strict_dimensions=()):
     lookup = {c["code"]: c for c in courses}
     errors = []
     codes = list(selected)
     context = planning_context(courses, completed, p)
-    target = context["target"] if target is None else target
+    target = context["target"]
     if any(code not in lookup for code in codes):
         return ["Unknown course selected."]
     if any(
@@ -271,7 +264,7 @@ def validate(selected, courses, completed, p, target=None, strict_dimensions=())
         x["message"] for x in calendar_violations(selected, courses, p, hard_only=True)
     )
     if "time" in strict:
-        errors.extend(calendar_errors(selected, courses, lookup, p))
+        errors.extend(calendar_errors(selected, lookup, p))
     return errors
 
 
@@ -281,11 +274,8 @@ def solve(
     completed,
     p,
     relevance,
-    locked=None,
-    banned=None,
     strict_dimensions=(),
     feasibility_only=False,
-    locked_sessions=None,
     career_floor=None,
     objective="balanced",
     priority_order=(),
@@ -307,26 +297,21 @@ def solve(
         ]
 
     done = set(completed)
-    banned = set(banned or ())
-    locked = set(locked or ()) - done
-    locked_sessions = locked_sessions or {}
     strict = set(strict_dimensions)
-    banned.update(p.exclude)
-    locked.update(set(p.must) - done)
+    excluded = set(p.exclude)
+    requested_mandatory = set(p.must) - done
     codes = [c["code"] for c in courses if c["term"] in context["terms"]]
     domains = {}
     for code in codes:
         c = lookup[code]
         choices = []
-        if code not in done and code not in banned and credit(c):
+        if code not in done and code not in excluded and credit(c):
             for section, events in c["sections"].items():
                 if not events:
                     continue
                 if internship_clash(events, p) or any(
                     event_issues(e, p, False, c["term"]) for e in events
                 ):
-                    continue
-                if code in locked_sessions and section != locked_sessions[code]:
                     continue
                 if "time" in strict and time_preference_cost(events, p, c["term"]):
                     continue
@@ -337,14 +322,7 @@ def solve(
                 ):
                     continue
                 choices.append(section)
-        if code in locked_sessions and not choices:
-            return [], [
-                "Requested session is unavailable: "
-                + code
-                + " "
-                + locked_sessions[code]
-            ]
-        if code in locked and not choices:
+        if code in requested_mandatory and not choices:
             return [], ["Requested mandatory course is unavailable: " + code]
         domains[code] = choices
 
@@ -352,7 +330,7 @@ def solve(
         c["code"]
         for c in courses
         if c["term"] in context["terms"] and c.get("kind") == "Required"
-    } | locked
+    } | requested_mandatory
     if required - set(codes):
         return [], [
             "Requested mandatory courses are unavailable: "
@@ -366,15 +344,6 @@ def solve(
                 "Requested courses are unavailable: " + ", ".join(sorted(missing))
             ]
         required |= requested
-    for code in locked_sessions:
-        if code not in domains:
-            return [], [
-                "Requested session is unavailable: "
-                + code
-                + " "
-                + locked_sessions[code]
-            ]
-        required.add(code)
     for code in required:
         if not domains.get(code):
             return [], ["No available session for required course " + code + "."]
@@ -467,7 +436,7 @@ def solve(
                 return False
         if calendar_violations(selected, courses, p, hard_only=True):
             return False
-        if "time" in strict and calendar_errors(selected, courses, lookup, p):
+        if "time" in strict and calendar_errors(selected, lookup, p):
             return False
         if (
             career_floor is not None

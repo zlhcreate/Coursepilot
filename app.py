@@ -6,12 +6,11 @@ import pandas as pd
 import streamlit as st
 from catalog import load_catalog
 from preferences import parse,Preferences
-from planner import campus,minutes,review_windows,validate,credit,DIMENSION_LABELS,planning_context,DEFAULT_CAPS,term_label
+from planner import campus,minutes,review_windows,credit,DIMENSION_LABELS,planning_context,DEFAULT_CAPS,term_label
 from rag import Retriever,RetrievalError
 from ai_client import PROVIDERS,HKUST_CHAT_MODELS,OPENAI_CHAT_MODELS,EMBEDDING_MODELS,get_api_key,provider_config,safe_api_error
 
 ROOT=Path(__file__).resolve().parent
-
 st.set_page_config(page_title='CoursePilot', layout='wide')
 
 def display_location(event):
@@ -86,13 +85,27 @@ version=(
     (ROOT/'catalog.py').stat().st_mtime_ns,
     tuple((str(p),p.stat().st_mtime_ns) for p in sorted((ROOT/'knowledge').rglob('*.docx')) if not p.name.startswith('~$')),
 )
-courses=catalog(version);lookup={c['code']:c for c in courses};targets=courses
+courses=catalog(version);lookup={c['code']:c for c in courses}
 if 'loaded' not in st.session_state:
-    for key,value in {'completed':[],'goal':'','cap1':8,'cap2':6}.items():st.session_state.setdefault(key,value)
-    st.session_state.setdefault('term_caps',dict(DEFAULT_CAPS,Spring_1=st.session_state.cap1,Spring_2=st.session_state.cap2))
-    st.session_state.update(loaded=True,results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],relevance={},revision=0,pref=None)
+    st.session_state.update(
+        loaded=True,
+        completed=[],
+        goal='',
+        term_caps=DEFAULT_CAPS.copy(),
+        results=[],
+        review=None,
+        decisions=[],
+        relaxed=[],
+        priority_order=[],
+        last_error=[],
+        relevance={},
+        revision=0,
+        pref=None,
+    )
 ss=st.session_state
-ss.setdefault('term_caps',dict(DEFAULT_CAPS,Spring_1=ss.get('cap1',8),Spring_2=ss.get('cap2',6)))
+ss.setdefault('completed',[])
+ss.setdefault('goal','')
+ss.setdefault('term_caps',DEFAULT_CAPS.copy())
 if ss.get('ui_schema')!='core-plan-v16':
     ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],relevance={},revision=0,pref=None,ui_schema='core-plan-v16')
     ss.pop('course_relevance',None)
@@ -106,7 +119,7 @@ signature=hashlib.sha256(('core-plan-v16'+str(version)+str((ROOT/'planner.py').s
 def invalidate():
     ss.pop('term_explanation_cache',None)
     ss.pop('_request_retriever',None)
-    ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],pref=None,relevance={},mode='')
+    ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],pref=None,relevance={})
     ss.revision=ss.get('revision',0)+1
     ss.pop('timetable_term',None)
     ss.pop('timetable_week',None)
@@ -117,23 +130,18 @@ def reset_review():
     invalidate()
 
 def activate_review(review):
-    prior_windows=(ss.get('review') or {}).get('internship_windows',[])
-    ss.pop('term_explanation_cache',None)
     if 'interpreted_preferences' in review:
         ss.pref=review['interpreted_preferences']
         ss.priority_order=review.get('priority_order',[])
     ss.relaxed=review.get('relaxed',[])
     ss.decisions=[{'relaxed':ss.relaxed}] if ss.relaxed else []
     ss.review=review
-    if prior_windows and not review.get('internship_windows'):
-        review['internship_windows']=prior_windows
     ss.results=review.get('plans',[]) if review['status']=='ready' else []
     ss.last_error=review.get('errors',[])
     ss.revision+=1
     if ss.results:
         grounded=ss.get('_request_retriever')
         if grounded is None:raise ValueError('Retrieval context expired. Submit the request again.')
-        ss.pop('term_explanation_cache',None)
 
 if ss.get('dataset_signature')!=signature:
     invalidate();ss.dataset_signature=signature
@@ -180,7 +188,7 @@ with st.sidebar:
         except Exception:secret_store=None
         api_key=get_api_key(provider,secret_store)
         chat_models=HKUST_CHAT_MODELS if provider=='HKUST GenAI' else OPENAI_CHAT_MODELS
-        default_chat='gpt-4.1-mini' if 'gpt-4.1-mini' in chat_models else chat_models[0]
+        default_chat='gpt-5-mini' if 'gpt-5-mini' in chat_models else chat_models[0]
         current_chat=ss.get('language_model_choice',default_chat)
         if current_chat not in chat_models:current_chat=default_chat
         ss.language_model_choice=current_chat
@@ -191,7 +199,6 @@ with st.sidebar:
         if current_embedding not in EMBEDDING_MODELS:current_embedding=default_embedding
         ss.embedding_model_choice=current_embedding
         embed_model=st.selectbox('Embedding model',EMBEDDING_MODELS,index=EMBEDDING_MODELS.index(current_embedding),key='embedding_model_choice')
-        use_semantic=True
         settings_id=hashlib.sha256((provider+api_key+llm_model+embed_model).encode()).hexdigest()
         if ss.get('api_settings_id')!=settings_id:
             ss.api_settings_id=settings_id;invalidate()
@@ -219,19 +226,19 @@ if submit:
         planning_stage='Starting course retrieval'
         try:
             with st.spinner('Checking whether your requests can be satisfied together…'):
-                retriever=Retriever(courses,ROOT,api_key,embed_model,base_url,use_semantic,auth_mode)
+                retriever=Retriever(courses,ROOT,api_key,embed_model,base_url,semantic=True,auth_mode=auth_mode)
                 ss['_request_retriever']=retriever
                 planning_stage='Searching the syllabus index'
                 retrieval_evidence=retriever.search(goal,k=8)
                 planning_stage='Interpreting your request with the language model'
-                p,mode=parse(goal,courses,api_key,llm_model,base_url,auth_mode,evidence=retrieval_evidence)
+                p=parse(goal,courses,api_key,llm_model,base_url,auth_mode,evidence=retrieval_evidence)
                 p.term_caps=ss.term_caps.copy()
                 planning_stage='Ranking courses by learning goals'
                 content_scores=retriever.rank_courses(p.learning_goals)
                 relevance={c['code']:max(0.0,content_scores.get(c['code'],0.0)) for c in targets}
                 high=max(relevance.values(),default=1) or 1
                 ss.relevance={k:v/high for k,v in relevance.items()}
-                ss.pref=p.model_dump();ss.mode=retriever.mode+' · '+mode
+                ss.pref=p.model_dump()
                 planning_stage='Searching for a compatible timetable'
                 review,window_rows=review_windows(courses,ss.completed,p,ss.relevance)
                 review['internship_windows']=window_rows
@@ -279,10 +286,6 @@ if ss.results:
     result=ss.results[0]
     selected=result['selected']
     p=Preferences(**ss.pref)
-    strict_dimensions=ss.review.get('strict_dimensions',())
-    errors=validate(selected,courses,ss.completed,p,strict_dimensions=strict_dimensions)
-    if errors:
-        ss.last_error=errors;ss.results=[];ss.review={'status':'error','errors':errors};st.rerun()
     events=events_for(selected,courses,term)
     weeks=sorted({date.fromisoformat(e['date'])-timedelta(days=date.fromisoformat(e['date']).weekday()) for e in events})
     if weeks:
