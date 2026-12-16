@@ -6,12 +6,12 @@ import pandas as pd
 import streamlit as st
 from catalog import load_catalog
 from preferences import parse,Preferences
-from planner import campus,minutes,solve,review_windows,validate,credit,DIMENSION_LABELS,ranked_sessions,planning_context,DEFAULT_CAPS,term_label
+from planner import campus,minutes,review_windows,validate,credit,DIMENSION_LABELS,planning_context,DEFAULT_CAPS,term_label
 from rag import Retriever
 from ai_client import PROVIDERS,HKUST_CHAT_MODELS,OPENAI_CHAT_MODELS,EMBEDDING_MODELS,get_api_key,provider_config,safe_api_error
 
 ROOT=Path(__file__).resolve().parent
-PUBLIC_MODE=os.environ.get('COURSEPILOT_PUBLIC','0')=='1'
+
 st.set_page_config(page_title='CoursePilot', layout='wide')
 
 def display_location(event):
@@ -26,7 +26,7 @@ def events_for(selected,courses,term=None):
     out=[]
     for c in courses:
         if c['code'] in selected and (term is None or c['term']==term):
-            for e in c['sections'][selected[c['code']]]:out.append(dict(e,location=display_location(e),code=c['code'],section=selected[c['code']],title=c['title'],teacher=c['teacher'],term=c['term']))
+            for e in c['sections'][selected[c['code']]]:out.append(dict(e,location=display_location(e),code=c['code'],section=selected[c['code']],title=c['title'],term=c['term']))
     return sorted(out,key=lambda e:(e['date'],e['start']))
 def meeting_groups(events):
     groups={}
@@ -82,7 +82,10 @@ def weekly(events,week):
 
 @st.cache_data
 def catalog(version):return load_catalog(ROOT)
-version=tuple((str(p),p.stat().st_mtime_ns) for p in sorted((ROOT/'knowledge').rglob('*.docx')) if not p.name.startswith('~$'))
+version=(
+    (ROOT/'catalog.py').stat().st_mtime_ns,
+    tuple((str(p),p.stat().st_mtime_ns) for p in sorted((ROOT/'knowledge').rglob('*.docx')) if not p.name.startswith('~$')),
+)
 courses=catalog(version);lookup={c['code']:c for c in courses};targets=courses
 if 'loaded' not in st.session_state:
     for key,value in {'completed':[],'goal':'','cap1':8,'cap2':6}.items():st.session_state.setdefault(key,value)
@@ -90,24 +93,22 @@ if 'loaded' not in st.session_state:
     st.session_state.update(loaded=True,results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],relevance={},revision=0,pref=None)
 ss=st.session_state
 ss.setdefault('term_caps',dict(DEFAULT_CAPS,Spring_1=ss.get('cap1',8),Spring_2=ss.get('cap2',6)))
-if ss.get('ui_schema')!='priority-order-v15':
-    ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],relevance={},revision=0,pref=None,ui_schema='priority-order-v15')
+if ss.get('ui_schema')!='core-plan-v16':
+    ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],relevance={},revision=0,pref=None,ui_schema='core-plan-v16')
+    ss.pop('course_relevance',None)
+    ss.pop('ranking_mode',None)
+    for key in list(ss):
+        if key == 'course_term' or key.startswith(('conflict_','plan_choice_','session_')):
+            del ss[key]
 ss.setdefault('request_text',ss.goal)
-signature=hashlib.sha256(('priority-order-v15'+str(version)+str((ROOT/'planner.py').stat().st_mtime_ns)).encode()).hexdigest()
+signature=hashlib.sha256(('core-plan-v16'+str(version)+str((ROOT/'planner.py').stat().st_mtime_ns)).encode()).hexdigest()
 
 def invalidate():
     ss.pop('term_explanation_cache',None)
-    ss.pop('term_option_cache',None)
     ss.pop('_request_retriever',None)
-    ss.pop('intent_audit',None)
-    ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],pref=None,relevance={},course_relevance={},ranking_mode='',mode='')
+    ss.update(results=[],review=None,decisions=[],relaxed=[],priority_order=[],last_error=[],pref=None,relevance={},mode='')
     ss.revision=ss.get('revision',0)+1
-    for key in list(ss):
-        if key in ('timetable_term','timetable_week','course_term') or key.startswith(('conflict_','plan_choice_','session_')):
-            del ss[key]
-
-def sync_plan_term(source,target):
-    ss[target]=ss[source]
+    ss.pop('timetable_term',None)
     ss.pop('timetable_week',None)
 
 def reset_review():
@@ -117,7 +118,6 @@ def reset_review():
 
 def activate_review(review):
     prior_windows=(ss.get('review') or {}).get('internship_windows',[])
-    ss.pop('term_option_cache',None)
     ss.pop('term_explanation_cache',None)
     if 'interpreted_preferences' in review:
         ss.pref=review['interpreted_preferences']
@@ -206,28 +206,15 @@ st.title('Course planner')
 
 with st.form('request'):
     goal=st.text_area('What would you like your academic year to look like?',key='request_text',placeholder='Please enter your mind about the courses',height=160)
-    manual_priority=st.checkbox('Set preference priority manually',value=False)
-    chosen_order=[]
-    if manual_priority:
-        chosen_order=st.multiselect(
-            'Preference priority (select from highest to lowest)',
-            ['courses','career','time','location'],
-            default=[],
-            format_func=lambda d:DIMENSION_LABELS[d],
-            placeholder='Select the four priorities in order',
-        )
     submit_col,reset_col,_=st.columns([1,1,4])
     submit=submit_col.form_submit_button('Submit',type='primary',use_container_width=True,disabled=not api_ready)
     reset_col.form_submit_button('Reset',on_click=reset_review,use_container_width=True)
-st.caption('Only unfinished terms are planned. Preferences are applied in priority order; academic rules and explicit restrictions remain enforced.')
 
 if submit:
     ss.goal=goal
     invalidate()
     if not api_ready:ss.last_error=['No API key is configured for the selected provider. Set it in the environment or Streamlit secrets.']
     elif not goal.strip():ss.last_error=['Please describe your course preferences before submitting.']
-    elif manual_priority and (len(chosen_order)!=4 or set(chosen_order)!={'courses','career','time','location'}):
-        ss.last_error=['Select all four preference priorities from highest to lowest, or turn off manual priority.']
     else:
         planning_stage='Starting course retrieval'
         try:
@@ -236,19 +223,14 @@ if submit:
                 ss['_request_retriever']=retriever
                 planning_stage='Searching the syllabus index'
                 retrieval_evidence=retriever.search(goal,k=8)
-                ss.intent_audit=[]
                 planning_stage='Interpreting your request with the language model'
-                p,mode=parse(goal,courses,api_key,llm_model,base_url,auth_mode,evidence=retrieval_evidence,audit_log=ss.intent_audit)
-                if manual_priority:
-                    p.priority_tiers=[[d] for d in chosen_order]
+                p,mode=parse(goal,courses,api_key,llm_model,base_url,auth_mode,evidence=retrieval_evidence)
                 p.term_caps=ss.term_caps.copy()
                 planning_stage='Ranking courses by learning goals'
                 content_scores=retriever.rank_courses(p.learning_goals)
                 relevance={c['code']:max(0.0,content_scores.get(c['code'],0.0)) for c in targets}
                 high=max(relevance.values(),default=1) or 1
                 ss.relevance={k:v/high for k,v in relevance.items()}
-                ss.course_relevance=content_scores
-                ss.ranking_mode='Semantic content relevance'
                 ss.pref=p.model_dump();ss.mode=retriever.mode+' · '+mode
                 planning_stage='Searching for a compatible timetable'
                 review,window_rows=review_windows(courses,ss.completed,p,ss.relevance)
@@ -275,97 +257,49 @@ review=ss.review
 if review and review['status']=='ready' and ss.results:
     st.success(f'Your plan is ready.')
     if review.get('relaxed'):
-        st.warning('Some preferences could not be fully satisfied: '+
-            ', '.join(DIMENSION_LABELS[d] for d in review['relaxed'])+'.')
-        for note in ss.results[0].get('compromises',[]):st.write('• '+note['message'])
+        st.info(
+            'Some preferences could not be fully met: '
+            + ', '.join(DIMENSION_LABELS[d] for d in review['relaxed'])
+            + '. If one is essential, revise your request and submit again.'
+        )
 elif context['target']==0:
     st.success('Your completed courses meet the 30 credit target. No additional plan is needed.')
 if ss.priority_order:
-    st.caption('Your chosen priority is '+' > '.join(DIMENSION_LABELS[d] for d in ss.priority_order))
+    st.caption('The AI understood your priority order as '+' > '.join(DIMENSION_LABELS[d] for d in ss.priority_order))
 if review and review.get('internship_windows'):
     st.dataframe(pd.DataFrame(review['internship_windows']),hide_index=True,use_container_width=True)
 
 result=None
 if ss.results:
-    active_term=ss.get('timetable_term',ss.get('course_term',context['terms'][0]))
+    active_term=ss.get('timetable_term',context['terms'][0])
     if active_term not in context['terms']:active_term=context['terms'][0]
-    ss.timetable_term=active_term;ss.course_term=active_term
-    timetable=st.container()
-    ranking=st.expander('Course rankings')
-    with timetable:
-        st.subheader('Your timetable')
-        with st.container(border=False,key='timetable_panel'):
-            term=st.selectbox('Half term',context['terms'],format_func=term_label,key='timetable_term',on_change=sync_plan_term,args=('timetable_term','course_term'))
-            option_cache=ss.setdefault('term_option_cache',{})
-            cache_key=(ss.revision,term)
-            if cache_key not in option_cache:
-                distinct={}
-                def add_option(plan,prefs,strict_dimensions=()):
-                    signature=tuple(sorted((code,tuple(sorted((event['date'],event['start'],event['end'],event['location'],event['type'])
-                        for event in lookup[code]['sections'][section]))) for code,section in plan['selected'].items()
-                        if lookup[code]['term']==term))
-                    distinct.setdefault(signature,(plan,prefs,tuple(strict_dimensions)))
-                add_option(ss.results[0],ss.pref,ss.review.get('strict_dimensions',()))
-                with st.spinner('Finding compatible '+term_label(term)+' schedules…'):
-                    scopes=ss.review.get('term_contexts') or [ss.review]
-                    for scope in scopes:
-                        prefs=scope.get('interpreted_preferences') or ss.pref
-                        choices,_=solve(courses,ss.completed,Preferences(**prefs),ss.relevance,
-                            strict_dimensions=scope.get('strict_dimensions') or (),
-                            career_floor=scope.get('career_optimum'),calendar_floor=scope.get('calendar_optimum'),
-                            priority_order=scope.get('priority_order') or (),enumerate_term=term)
-                        for choice in choices:add_option(choice,prefs,scope.get('strict_dimensions') or ())
-                option_cache[cache_key]=list(distinct.values())
-            options=option_cache[cache_key]
-            index=st.selectbox(f'{term_label(term)} schedule ({len(options)} found)',range(len(options)),
-                format_func=lambda i:'Alternative '+str(i+1),key=f'plan_choice_{ss.revision}_{term}')
-            st.caption('Options are those found by the bounded Python search; additional compatible schedules may exist.')
-            result,prefs,strict_dimensions=options[index]
-            selected=result['selected'];p=Preferences(**prefs)
-            errors=validate(selected,courses,ss.completed,p,strict_dimensions=strict_dimensions)
-            if errors:
-                ss.last_error=errors;ss.results=[];ss.review={'status':'error','errors':errors};st.rerun()
-            events=events_for(selected,courses,term)
-            weeks=sorted({date.fromisoformat(e['date'])-timedelta(days=date.fromisoformat(e['date']).weekday()) for e in events})
-            if weeks:
-                week=st.selectbox('Week beginning',weeks,key='timetable_week',format_func=lambda d:d.strftime('%d %b %Y'))
-                st.html(weekly(events,week))
-            else:st.info('No selected courses in this term.')
-    with ranking:
-        st.subheader('Course priority')
-        with st.container(border=False,key='session_panel'):
-            term_scope=st.selectbox('Course term',context['terms'],format_func=term_label,key='course_term',on_change=sync_plan_term,args=('course_term','timetable_term'))
-            ranked=ranked_sessions(courses,ss.completed,p,ss.get('course_relevance',{}),selected,priority_order=ss.priority_order)
-            rows=[row for row in ranked if row['course']['term']==term_scope]
-            st.caption('Alternative '+str(index+1)+' · '+str(len(rows))+' ranked sessions · request fit')
-            required_column,elective_column=st.columns(2,gap='small')
-            for column,kind,title in [(required_column,'Required','Required'),(elective_column,'Elective','Electives')]:
-                with column:
-                    st.markdown('#### '+title)
-                    st.caption('Ranked by your time and campus requests. All required courses remain mandatory.' if kind=='Required' else 'Ranked by all your requests and compatibility with this alternative, using your confirmed order.')
-                    group_rows=[row for row in rows if row['course'].get('kind','Elective')==kind]
-                    if not group_rows:st.caption('No '+('required courses' if kind=='Required' else 'electives')+' in this term.')
-                    for row in group_rows:
-                        c=row['course'];code=row['code'];section=row['section']
-                        with st.container(border=False,key=f"course_card_{code}_{section}"):
-                            st.checkbox(f"Rank {row['rank']} · {code} · {section}",value=row['selected'],disabled=True,key=f"session_{code}_{section}_{ss.revision}_{index}")
-                            st.markdown('**'+c['title']+'**')
-                            st.caption(c['teacher'])
-                            for group in meeting_groups(row['events']):
-                                st.caption(group['weekday']+' '+group['start']+'–'+group['end']+' · '+group['type']+' · '+group['location'])
-                            if c['approval_required']:st.caption('Instructor screening / interview required')
-                            if c['paired']:st.caption('Paired enrollment: '+c['paired'])
+    ss.timetable_term=active_term
+    st.subheader('Your timetable')
+    term=st.selectbox('Half term',context['terms'],format_func=term_label,key='timetable_term')
+    result=ss.results[0]
+    selected=result['selected']
+    p=Preferences(**ss.pref)
+    strict_dimensions=ss.review.get('strict_dimensions',())
+    errors=validate(selected,courses,ss.completed,p,strict_dimensions=strict_dimensions)
+    if errors:
+        ss.last_error=errors;ss.results=[];ss.review={'status':'error','errors':errors};st.rerun()
+    events=events_for(selected,courses,term)
+    weeks=sorted({date.fromisoformat(e['date'])-timedelta(days=date.fromisoformat(e['date']).weekday()) for e in events})
+    if weeks:
+        week=st.selectbox('Week beginning',weeks,key='timetable_week',format_func=lambda d:d.strftime('%d %b %Y'))
+        st.html(weekly(events,week))
+    else:st.info('No selected courses in this term.')
     cache=ss.setdefault('term_explanation_cache',{})
-    explanation_key=(ss.revision,term,index,llm_model)
+    explanation_key=(ss.revision,term,llm_model)
     if explanation_key not in cache:
         try:
             retriever=ss['_request_retriever']
             term_courses=[code for code in selected if lookup[code]['term']==term]
             evidence=[item for code in term_courses for item in retriever.search(ss.goal,k=1,code=code)]
-            scope_key=('preferences',ss.revision,term,index,llm_model)
+            scope_key=('preferences',ss.revision,term,llm_model)
             if scope_key not in cache:
                 cache[scope_key]=retriever.term_goals(
-                    term,ss.goal,ss.decisions,result.get('compromises',[]),p.open_questions,llm_model)
+                    term,ss.goal,ss.decisions,p.open_questions,llm_model)
             facts={
                 'term':term,
                 'applicable_preferences':cache[scope_key],
@@ -386,9 +320,9 @@ if ss.results:
         st.write(explanation)
     else:
         st.caption('The timetable is ready, but the AI explanation could not be generated.')
-        if st.button('Retry explanation',key=f'retry_explanation_{ss.revision}_{term}_{index}'):
+        if st.button('Retry explanation',key=f'retry_explanation_{ss.revision}_{term}'):
             cache.pop(explanation_key,None)
-            cache.pop(('preferences',ss.revision,term,index,llm_model),None)
+            cache.pop(('preferences',ss.revision,term,llm_model),None)
             st.rerun()
     st.divider()
 if not result:

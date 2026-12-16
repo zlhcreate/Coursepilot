@@ -1,4 +1,4 @@
-import re, json, hashlib
+import re
 from pathlib import Path
 from datetime import date
 from docx import Document
@@ -26,21 +26,17 @@ def ingest(root):
         title=lines[0].split(' - ',1)[-1]
         credit=re.search(r'(\d+)\s*credits',text,re.I)
         credits=int(credit[1]) if credit else (2 if re.search(r'two.credit',text,re.I) else None)
-        teacher=re.search(r'(?m)^Instructor:\s*(.+)',text)
         c={'code':code,
            'title':title,
            'term':term,
            'kind':'Required' if '| Required' in text else 'Elective',
            'credits':credits,
-           'credit_origin':'source' if credits else 'unknown','teacher':teacher[1] if teacher else 'To be announced',
-           'source':str(p.relative_to(root)),'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),
+           'source':str(p.relative_to(root)),
            'text':text,
            'sections':{},
            'prerequisites':[],
            'exclusions':[],
-           'paired':None,
-           'approval_required':'reviewing CVs' in text,
-           'issues':[]}
+           'paired':None}
         if 'requires ISOM5510' in text or 'Prerequisite: ISOM5510' in text:c['prerequisites']=['ISOM5510']
         if 'Prerequisite: MGMT5984' in text:c['prerequisites']=['MGMT5984']
         if code in ('MGMT5984','MGMT5985'):c['paired']='MGMT5985' if code=='MGMT5984' else 'MGMT5984'
@@ -60,14 +56,9 @@ def ingest(root):
         for m in re.finditer(r'Final exam for all sections:\s*(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})[^\n]*?((?:Jan|Feb|Mar)\.?\s*\d{1,2})',schedule):
             for ev in c['sections'].values():
                 for day in dates(m[3]):ev.append({'date':day,'start':m[1],'end':m[2],'location':'Exam venue TBC','type':'Exam','status':'source; not independently verified'})
-        if not c['sections']:c['issues'].append('No usable schedule was parsed.')
-        if credits is None:c['issues'].append('Credits are not stated.')
         c['assessments']=[x for x in lines if ' | ' in x and '%' in x]
         records.append(c)
     return records
 
 def load_catalog(root):
-    root=Path(root); data=root/'data';data.mkdir(exist_ok=True)
-    courses=ingest(root)
-    (data/'courses.json').write_text(json.dumps(courses,indent=2))
-    return courses
+    return ingest(Path(root))

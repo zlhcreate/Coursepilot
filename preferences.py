@@ -41,10 +41,10 @@ class Preferences(BaseModel):
     priority_tiers:List[List[str]]=Field(default_factory=list,description='Strict highest-first priority order: four singleton lists using courses, career, time, location once each. No tied priorities.')
 
 
-def parse(text,courses,key='',model='gpt-4.1-mini',base_url=None,auth_mode='auto',evidence=None,audit_log=None):
+def parse(text,courses,key='',model='gpt-4.1-mini',base_url=None,auth_mode='auto',evidence=None):
     if not key or not key.strip():
         raise ValueError('An API key is required to interpret course-planning requests.')
-    return parse_grounded(text,courses,key,model,base_url,auth_mode,evidence or (),audit_log)
+    return parse_grounded(text,courses,key,model,base_url,auth_mode,evidence or ())
 
 
 DIMENSIONS=('courses','time','location','career')
@@ -243,9 +243,8 @@ POLICY = dedent("""
     Leave academic feasibility, enrollment requirements and timetable
     conflict detection to the planning engine.
 
-    The planning engine may compromise on optional preferences in priority
-    order and must report the compromises. Mandatory restrictions remain hard.
-    A priority order explicitly selected in the interface overrides inference.
+    The planning engine may relax optional preferences in inferred priority
+    order. Mandatory restrictions remain hard.
 
     # 7. Clarification and Output
     Return short, specific clarification_questions only for genuinely
@@ -263,7 +262,7 @@ def compile_preferences(answer,courses):
     p.open_questions=answer.clarification_questions
     if p.internship and p.internship.start>=p.internship.end:raise ValueError('Invalid internship hours.')
     defaults=Preferences()
-    # Reject invented legacy time fields instead of trusting an ambiguous conversion.
+    #reject invented legacy time fields instead of trusting an ambiguous conversion.
     for name in TIME_FIELDS:
         if name in ('blocked_days','avoid_days','max_days','consecutive_days'):continue
         if getattr(p,name)!=getattr(defaults,name):
@@ -357,7 +356,7 @@ def decode_response(content):
     return RagInterpretation.model_validate(body)
 
 
-def parse_grounded(text,courses,key,model,base_url,auth_mode,evidence=(),audit_log=None):
+def parse_grounded(text,courses,key,model,base_url,auth_mode,evidence=()):
     from ai_client import make_client
     if not key.strip():raise IntentError('Connect and verify your API before submitting.')
     if not evidence:raise IntentError('No course evidence was retrieved. Check the course knowledge files and submit again.')
@@ -378,13 +377,11 @@ def parse_grounded(text,courses,key,model,base_url,auth_mode,evidence=(),audit_l
                 detail='; '.join('.'.join(map(str,e['loc']))+': '+e['type'] for e in error.errors(include_input=False)[:6])
             elif isinstance(error,json.JSONDecodeError):detail='Invalid JSON syntax.'
             else:detail=str(error)
-            if audit_log is not None:audit_log.append({'stage':'interpretation','status':'model_output_invalid','attempt':attempt+1,'detail':detail,'source_ids':[x['id'] for x in evidence]})
             if attempt<2:
                 #repair format contradictions using the same question and context.
                 messages=messages+[{'role':'assistant','content':(content or '')[:24000]},{'role':'user','content':'Your output could not be used: '+detail+' Correct the JSON/types while preserving the original student request. Negative afternoon means avoid afternoon, not latest18:00. Return the required schema only. Ask clarification_questions if the request is genuinely ambiguous.'}]
                 continue
             raise IntentError('The AI interpretation could not be validated after two repair attempts. '
                 'Reason: '+detail+' No timetable was generated.') from None
-        if audit_log is not None:audit_log.append({'stage':'interpretation','status':'ready','attempt':attempt+1,'source_ids':[x['id'] for x in evidence],'time_requests':[x.model_dump() for x in answer.time_requests]})
         return preferences,'RAG retrieval + LLM interpretation'
     raise IntentError('The AI could not interpret your request. Please retry.')

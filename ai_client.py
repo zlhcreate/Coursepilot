@@ -67,36 +67,12 @@ def make_client(key, base_url, auth_mode='bearer', timeout=35):
         max_retries=0,
     )
 
-
-def available_chat_models(key, base_url, auth_mode='bearer', client=None):
-    if not key or not key.strip():
-        raise ValueError('No API key is configured for the selected provider.')
-    c = client or make_client(key, base_url, auth_mode, timeout=20)
-    excluded = ('embedding', 'dall-e', 'image', 'whisper', 'tts', 'moderation', 'audio')
-    return sorted({
-        model.id.strip()
-        for model in c.models.list().data
-        if isinstance(getattr(model, 'id', None), str)
-        and model.id.strip()
-        and not any(word in model.id.lower() for word in excluded)
-    })
-
-
 def safe_api_error(error):
-    name = type(error).__name__
     status = getattr(error, 'status_code', None)
-    if name == 'AuthenticationError' or status == 401:
-        return 'Authentication failed. Check the API key configured for this provider.'
-    if name == 'PermissionDeniedError' or status == 403:
-        return 'Access denied. Check the provider subscription and model permissions.'
-    if name == 'NotFoundError' or status == 404:
-        return 'The API endpoint or selected model was not found.'
-    if name == 'RateLimitError' or status == 429:
-        return 'The provider rate limit or quota was reached.'
-    if name in ('APITimeoutError', 'TimeoutError'):
-        return 'The provider timed out. Retry the request.'
-    if name == 'APIConnectionError':
-        return 'Could not connect to the configured API provider.'
-    if name == 'BadRequestError' or status == 400:
-        return 'The provider rejected the request. Check the selected model and API support.'
-    return 'API request failed (' + name + '). Check provider settings; credentials are not shown.'
+    messages = {
+        401: 'Authentication failed. Check the API key configured for this provider.',
+        403: 'Access denied. Check the provider subscription and model permissions.',
+        404: 'The API endpoint or selected model was not found.',
+        429: 'The provider rate limit or quota was reached.',
+    }
+    return messages.get(status, 'API request failed. Check provider settings.')
