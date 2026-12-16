@@ -294,7 +294,11 @@ def _time_request_interval(rule, scoped):
         )
     if not valid:
         message = (
-            'Invalid scoped time interval.'
+            'A term-specific custom time request needs start and end minute '
+            'values from 0 to 1440, with start no later than end. Use 0 and '
+            '1440 for a whole-day restriction. If the request does not give '
+            'enough information to determine the interval, ask a clarification '
+            'question instead of guessing.'
             if scoped
             else 'A custom interval needs valid start/end minutes.'
         )
@@ -407,7 +411,7 @@ def parse_grounded(text,courses,key,model,base_url,auth_mode,evidence=()):
             else:detail=str(error)
             if attempt<2:
                 #repair format contradictions using the same question and context.
-                messages=messages+[{'role':'assistant','content':(content or '')[:24000]},{'role':'user','content':'Your output could not be used: '+detail+' Correct the JSON/types while preserving the original student request. Negative afternoon means avoid afternoon, not latest18:00. Return the required schema only. Ask clarification_questions if the request is genuinely ambiguous.'}]
+                messages=messages+[{'role':'assistant','content':(content or '')[:24000]},{'role':'user','content':'Your output could not be used: '+detail+' Correct the JSON/types while preserving every clearly understood request. For a term-specific custom time interval, use explicit start/end minute values from 0 to 1440 with start no later than end; use 0 and 1440 for a whole-day restriction. If the request does not determine the interval, omit that malformed time_request and ask a concise clarification_question instead of guessing. Preserve all other valid preferences. Negative afternoon means avoid afternoon, not latest18:00. Return the required schema only.'}]
                 continue
             raise IntentError('The AI interpretation could not be validated after two repair attempts. '
                 'Reason: '+detail+' No timetable was generated.') from None
