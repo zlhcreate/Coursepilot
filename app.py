@@ -7,7 +7,7 @@ import streamlit as st
 from catalog import load_catalog
 from preferences import parse,Preferences
 from planner import campus,minutes,review_windows,validate,credit,DIMENSION_LABELS,planning_context,DEFAULT_CAPS,term_label
-from rag import Retriever
+from rag import Retriever,RetrievalError
 from ai_client import PROVIDERS,HKUST_CHAT_MODELS,OPENAI_CHAT_MODELS,EMBEDDING_MODELS,get_api_key,provider_config,safe_api_error
 
 ROOT=Path(__file__).resolve().parent
@@ -291,18 +291,17 @@ if ss.results:
     else:st.info('No selected courses in this term.')
     cache=ss.setdefault('term_explanation_cache',{})
     explanation_key=(ss.revision,term,llm_model)
+    error_key=(*explanation_key,'error')
     if explanation_key not in cache:
         try:
             retriever=ss['_request_retriever']
             term_courses=[code for code in selected if lookup[code]['term']==term]
             evidence=[item for code in term_courses for item in retriever.search(ss.goal,k=1,code=code)]
-            scope_key=('preferences',ss.revision,term,llm_model)
-            if scope_key not in cache:
-                cache[scope_key]=retriever.term_goals(
-                    term,ss.goal,ss.decisions,p.open_questions,llm_model)
             facts={
                 'term':term,
-                'applicable_preferences':cache[scope_key],
+                'student_request':ss.goal,
+                'confirmed_decisions':ss.decisions,
+                'open_questions':p.open_questions,
                 'selected_courses':[{
                     'code':code,'section':selected[code],'title':lookup[code]['title'],
                     'kind':lookup[code]['kind'],
@@ -312,17 +311,23 @@ if ss.results:
             }
             with st.spinner('Writing the '+term_label(term)+' course explanation…'):
                 cache[explanation_key]=retriever.plan_paragraph(facts,evidence,llm_model)
-        except Exception:
+            cache.pop(error_key,None)
+        except Exception as e:
             cache[explanation_key]=''
+            if isinstance(e,RetrievalError):
+                cache[error_key]=str(e)
+            else:
+                cache[error_key]=safe_api_error(e)+' ('+type(e).__name__+')'
     explanation=cache[explanation_key]
     st.subheader(term_label(term)+' · Course explanation')
     if explanation:
         st.write(explanation)
     else:
-        st.caption('The timetable is ready, but the AI explanation could not be generated.')
+        detail=cache.get(error_key,'Unknown explanation error.')
+        st.caption('The timetable is ready, but the AI explanation failed: '+detail)
         if st.button('Retry explanation',key=f'retry_explanation_{ss.revision}_{term}'):
             cache.pop(explanation_key,None)
-            cache.pop(('preferences',ss.revision,term,llm_model),None)
+            cache.pop(error_key,None)
             st.rerun()
     st.divider()
 if not result:
