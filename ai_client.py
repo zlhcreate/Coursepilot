@@ -67,8 +67,16 @@ def make_client(key, base_url, auth_mode='bearer', timeout=35):
         max_retries=0,
     )
 
-def safe_api_error(error):
+def safe_api_error(error, secret=None):
     status = getattr(error, 'status_code', None)
+    if status == 400:
+        detail = getattr(error, 'message', '')
+        if detail:
+            detail = str(detail)
+            if secret:
+                detail = detail.replace(secret, '[redacted]')
+            return 'The provider rejected the request: ' + detail[:240]
+        return 'The provider rejected the request (HTTP 400).'
     messages = {
         401: 'Authentication failed. Check the API key configured for this provider.',
         403: 'Access denied. Check the provider subscription and model permissions.',

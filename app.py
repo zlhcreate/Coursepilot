@@ -317,7 +317,7 @@ if ss.results:
             if isinstance(e,RetrievalError):
                 cache[error_key]=str(e)
             else:
-                cache[error_key]=safe_api_error(e)+' ('+type(e).__name__+')'
+                cache[error_key]=safe_api_error(e,api_key)+' ('+type(e).__name__+')'
     explanation=cache[explanation_key]
     st.subheader(term_label(term)+' · Course explanation')
     if explanation:
