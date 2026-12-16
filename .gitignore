@@ -1,0 +1,11 @@
+.DS_Store
+.venv/
+__pycache__/
+.mypy_cache/
+.streamlit/secrets.toml
+memory/
+output/
+data/courses.json
+data/*.npy
+data/chunks.json
+data/local_streamlit.log
